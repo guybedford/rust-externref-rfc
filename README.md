@@ -49,7 +49,7 @@ This proposal is thus a response to that: rather than representing `externref` v
 
 This proposal specifies a boxed externref which, instead of referring to the unsized and unrepresentable `__externref_t`, is built on `externref_ptr`, a raw pointer to a table slot holding the externref, which is fully sized and representable. On top of it, `Externref` is an owned pointer freed on drop and `ExternrefRef<'a>` is a borrowed one, analogous to `RawFd`, `OwnedFd` and `BorrowedFd<'a>`.
 
-To support FFI, `extern "C"` signatures may use a `ByValue<_>` wrapper which acts as an ABI signal that the position is marshalled as `__externref_t` rather than as a slot pointer. Arguments are `ByValue<ExternrefRef<'_>>` and returns are `ByValue<Externref>`. This is then fully compatible with C and JS linking conventions for proper `externref` passing on the FFI boundary.
+To support FFI, `extern "C"` signatures may use a `ByValue<_>` wrapper which acts as an ABI signal that the position is marshalled as `__externref_t` rather than as a table index. Arguments are `ByValue<ExternrefRef<'_>>` and returns are `ByValue<Externref>`. This is then fully compatible with C and JS linking conventions for proper `externref` passing on the FFI boundary.
 
 The `ByValue<_>` wrapper works by having the compiler emit table operations at the boundary: for an argument, the `externref` is loaded from the borrowed slot with `table.get` and passed by value; for a return, a slot is allocated and the returned `externref` is stored into it with `table.set`.
 
@@ -82,7 +82,7 @@ That visibility is what enables optimization. Hood Chatham's [LLVM RFC for `__ex
 
 The proposal does not depend on new backend support. In a first phase Rust owns the table and its allocator, since `externref_ptr` is opaque and can be represented as a plain table index. This gives complete by-value interop with C and the host, at the cost that existing toolchains pay today.
 
-The optimizations, and sharing slot pointers with C as `__externref_t*`, depend on the LLVM RFC, which has not yet been approved. Adopting it is a change of representation only, with no change to user code.
+The optimizations, and sharing slots with C as `__externref_t*`, depend on the LLVM RFC, which has not yet been approved. Adopting it is a change of representation only, with no change to user code.
 
 ## Next Steps
 

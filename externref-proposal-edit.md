@@ -7,13 +7,13 @@ the host garbage collector. Thus, adding to Rust a type that is lowered to an
 externref violates the operational semantics of Rust. Instead, Rust will only
 handle pointers to `externref`.
 
-We define a raw pointer type and two user-facing types built on it:
+We define three new types:
 * `externref_ptr` which is a raw pointer to a table slot holding an externref,
 * `Externref` which represents an owned externref pointer, and
 * `ExternrefRef<'a>` which represents a borrowed externref pointer that is
    guaranteed to be valid for lifetime `'a`.
 
-These are all passed as a slot pointer to/from `extern "C"` functions. (Or any
+These are all passed as a table index to/from `extern "C"` functions. (Or any
 other non "rust" ABI functions, I'm going to call them `extern "C"` functions
 throughout.)
 
@@ -21,18 +21,18 @@ It is a key requirement for us that it should be possible to call C functions
 that take and return `__externref_t` directly. For this reason, we define a
 `ByValue<_>` struct that can be used to wrap `Externref` and `ExternrefRef<'a>`.
 It marks the parameters and return values of `extern "C"` functions as
-representing `__externref_t` instead of a slot pointer. If any of the
+representing `__externref_t` instead of a table index. If any of the
 parameters or the return values have the `ByValue<_>` marker, the compiler emits
-appropriate wrappers to adapt between the slot pointer and `__externref_t`.
+appropriate wrappers to adapt between the table index and `__externref_t`.
 
 The only place that we materialize a true `externref` is at the boundary of an
 `extern "C"` function when a parameter or return type is explicitly marked
 `ByValue<_>`.
 
-The table holding the slots can be owned by Rust, so the proposal does not
+The externref table can be owned by Rust, so the proposal does not
 depend on any new backend support. There is an LLVM RFC for pointers to
 externref which makes the same table visible to LLVM and to C. This enables
-optimization of the table operations, and sharing of slot pointers with C as
+optimization of the table operations, and sharing of slots with C as
 `__externref_t*`. The proposal is structured so that adopting it is a change of
 representation only, in two [implementation phases](#implementation-phases).
 
@@ -50,10 +50,11 @@ calls, and it is nullable, with `ref.null` as a valid value.
 A Wasm module cannot inspect it, cannot store it in linear memory, and cannot
 turn it into an integer. The only places `externref` can live are the operand
 stack, locals, globals, and *tables*: typed arrays of references, indexed by
-integer, accessed with `table.get` and `table.set`. Holding an externref in a
-table slot is therefore the only way a module can keep one in a long-lived data
-structure or pass its address around, by representing it as a slot index that
-*can* be stored in memory.
+integer, accessed with `table.get` and `table.set`. This proposal calls an
+element of a table a *slot*. Holding an externref in a slot is therefore the
+only way a module can keep one in a long-lived data structure or pass its
+address around, by representing it as a table index that *can* be stored in
+memory.
 
 ### LLVM RFC to add support for pointer to externref
 
@@ -88,9 +89,9 @@ code is needed to pass externref pointers between them.
 
 ## Implementation Phases
 
-The specification below is written against an opaque slot pointer and a small
-set of functions, so nothing in it depends on how the backend represents a slot
-pointer or on who provides the table. That allows the work to land in two
+The specification below is written against the opaque `externref_ptr` type and
+a small set of functions, so nothing in it depends on how the backend represents
+it or on who provides the table. That allows the work to land in two
 phases, with the second changing only the representation. No user code changes
 between them.
 
@@ -117,10 +118,10 @@ This is the model that toolchains such as wasm-bindgen implement today, moved
 into the compiler. By-value `externref` interop with C and with the host is
 complete in this phase. What it lacks is optimization of the table operations,
 since an integer index carries no provenance and the allocator calls are opaque,
-and sharing of slot pointers with C, since C has no pointer to externref type.
+and sharing of slots with C, since C has no pointer to externref type.
 
 Dynamic linking is out of scope for this phase. Each linked module has its own
-private table, so a slot pointer is only meaningful within it. Between
+private table, so a table index is only meaningful within it. Between
 separately linked modules externrefs are passed by value, which needs nothing
 shared.
 
@@ -136,13 +137,13 @@ declared with all the attributes that LLVM normally emits. This adds:
   allocations whose slot does not escape.
 * **A table stack.** A slot that is scoped to a call becomes an `alloca` in
   `addrspace(2)`.
-* **Pointer interop with C.** A slot pointer is an `__externref_t*`, so slot
-  pointers pass between C and Rust with no glue, and a slot allocated in C may
-  be freed in Rust or vice versa.
-* **Dynamic linking.** Passing slot pointers between separately linked modules
-  requires them to share the table and its allocator, as they do the function
-  table and `malloc`. How these are imported and exported is defined by LLVM and
-  the WebAssembly tool conventions, rather than by this proposal.
+* **Pointer interop with C.** An `externref_ptr` is an `__externref_t*`, so it
+  passes between C and Rust with no glue, and a slot allocated in C may be freed
+  in Rust or vice versa.
+* **Dynamic linking.** Passing an `externref_ptr` between separately linked
+  modules requires them to share the table and its allocator, as they do the
+  function table and `malloc`. How these are imported and exported is defined by
+  LLVM and the WebAssembly tool conventions, rather than by this proposal.
 
 A backend other than LLVM can stay at the phase 1 representation indefinitely;
 `__externref_t*` is an `i32` at the wasm level either way.
@@ -169,11 +170,11 @@ write the slot. It is `Copy` and pointer-sized. Like raw pointers, it is
 as `ptr addrspace(2)` with the ABI of `__externref_t*`.
 
 Its semantics are those of a pointer with provenance in both phases, following
-the same rules as `*mut T`, so that code written against phase 1 remains valid
-in phase 2. Slot `0` is reserved as a null niche. Each `externref_alloc` call
-produces a distinct allocation. It is not allowed to cast `externref_ptr`
-directly to or from an integer, but it is possible to use `expose_provenance()`
-and `with_exposed_provenance()` to do so.
+the allocation and provenance rules of `*mut T`, so that code written against
+phase 1 remains valid in phase 2. Slot `0` is reserved as a null niche. Each
+`externref_alloc` call produces a distinct allocation. It is not allowed to cast
+`externref_ptr` directly to or from an integer, but it is possible to use
+`expose_provenance()` and `with_exposed_provenance()` to do so.
 
 It is only available on `wasm32`/`wasm64` targets with the `reference-types`
 target feature, and lives in `core::arch::wasm32` alongside the types below.
@@ -223,15 +224,18 @@ inline:
 ### Raw Pointer Safety Model
 
 A table slot is an allocation, and `externref_ptr` is a raw pointer to it. The
-rules are those of `*mut T` with the table in place of memory:
+rules for allocating, using and freeing a slot are those of `*mut T` with the
+table in place of memory. Unlike `*mut T` there are no aliasing rules, since no
+Rust reference can point into the table:
 
 * **Undefined behaviour**: calling any helper on a null or freed slot; freeing a
   slot twice; freeing a slot that did not come from `externref_alloc`.
   The `unsafe` on the helpers gates these.
-* **Not undefined behaviour**: leaking a slot. Like `mem::forget`, it pins the
-  host object but violates no Rust invariant. A slot *containing* `ref.null` is
-  an ordinary value, and a freshly allocated slot is valid, non-null, and holds
-  `ref.null`.
+* **Not undefined behaviour**: aliasing. Any number of pointers to the same live
+  slot may be used to read and write it in any order. Leaking a slot is not
+  undefined either: like `mem::forget`, it pins the host object but violates no
+  Rust invariant. A slot *containing* `ref.null` is an ordinary value, and a
+  freshly allocated slot is valid, non-null, and holds `ref.null`.
 
 ### From Pointers to By-Value Externrefs
 
@@ -242,7 +246,7 @@ convert between slot and value at the `extern "C"` boundary, and some type in
 the signature has to mark the positions where it does so.
 
 The smallest design would be one more raw type for those positions: the same
-slot pointer as `externref_ptr`, passed as a bare `__externref_t` when it is a
+table index as `externref_ptr`, passed as a bare `__externref_t` when it is a
 top-level parameter or return.
 
 ```rs
@@ -457,7 +461,7 @@ sees uses plain `externref` parameters and results. Clang, GCC, or hand-written
 wat link against it without knowing anything about Rust.
 
 The conversions below are shown in C, using the notation of the LLVM RFC in
-which an `__externref_t*` is a slot pointer, `*p` is a `table.get` and `*p = x`
+which an `__externref_t*` is a table index, `*p` is a `table.get` and `*p = x`
 is a `table.set`. They are the same in both phases.
 
 #### Import ABI Wrappers
@@ -529,7 +533,7 @@ void c_import_do_call(__externref_t* x, __externref_t* y, __externref_t* result)
 
 For a Rust-defined `extern` function, the exported symbol is a
 compiler-generated wrapper with the C by-value signature that calls the real
-Rust body with slot pointers:
+Rust body with table indices:
 
 * `ByValue<Externref>` argument: Compile error. Declare the parameter as
   `ByValue<ExternrefRef<'_>>` and call `.to_owned()` in the body if an owned
@@ -745,7 +749,7 @@ fn swap(a: ExternrefRef<'_>, b: ExternrefRef<'_>) {
 }
 ```
 
-The other common case, once slot pointers can be shared with C in phase 2, is a
+The other common case, once slots can be shared with C in phase 2, is a
 C function that returns through an out-pointer, where the received value is only
 forwarded:
 
