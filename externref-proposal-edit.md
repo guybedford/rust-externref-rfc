@@ -242,67 +242,123 @@ Rust reference can point into the table:
 `externref_ptr` and its helpers are enough to hold externrefs and to pass their
 slots between Rust functions. They are not enough to call a host import or a C
 function that takes or returns a bare `__externref_t`. For that, the compiler must
-convert between slot and value at the `extern "C"` boundary, and some type in
+convert between slot and value at the `extern "C"` boundary, and something in
 the signature has to mark the positions where it does so.
 
-The smallest design would be one more raw type for those positions: the same
-table index as `externref_ptr`, passed as a bare `__externref_t` when it is a
-top-level parameter or return.
+The conversions act on the slots they are given, which gives each direction an
+obligation:
+
+* **A by-value parameter is read.** Passing an externref by value means loading
+  it from the argument slot, so the slot must be live for the call.
+* **A by-value return is freed.** The body of an exported function returns a
+  slot, and the export must return the value in it. Nothing else can free that
+  slot afterwards, so the boundary must, and the body must therefore return a
+  heap slot that nothing else refers to.
+
+There are two places to put these obligations, which give two designs:
+
+* **Primitives only.** One more raw type marks the by-value positions:
+  `externref`, the same table index as `externref_ptr`, passed as a bare
+  `__externref_t` when it is a top-level parameter or return. It has no lifetime
+  and no invariants, so the obligations fall on the programmer through `unsafe`.
+  Owned and borrowed types are an ordinary library over the raw types, as
+  `OwnedFd` and `BorrowedFd<'a>` are over `RawFd`.
+* **Owned and borrowed types.** The obligations are a borrow and a transfer of
+  ownership, which Rust already expresses in types. The by-value positions are
+  marked on types which carry them as invariants, `ExternrefRef<'a>` for
+  parameters and `Externref` for returns, and the compiler checks them.
 
 ```rs
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub struct externref(externref_ptr);
+// __externref_t c_import(__externref_t x);
+// __externref_t c_export(__externref_t x);
 
+// Primitives only
 unsafe extern "C" {
-    // __externref_t c_import(__externref_t x);
     fn c_import(x: externref) -> externref;
 }
 
-// __externref_t c_export(__externref_t x);
 #[unsafe(no_mangle)]
-extern "C" fn c_export(x: externref) -> externref { /* ... */ }
+#[unsafe(externref_return)]
+unsafe extern "C" fn c_export(x: externref) -> externref { /* ... */ }
+
+// Owned and borrowed types
+unsafe extern "C" {
+    fn c_import(x: ByValue<ExternrefRef<'_>>) -> ByValue<Externref>;
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn c_export(x: ByValue<ExternrefRef<'_>>) -> ByValue<Externref> { /* ... */ }
 ```
 
-Owned and borrowed types would then be an ordinary library over the raw types,
-as `OwnedFd` and `BorrowedFd<'a>` are over `RawFd`.
+| | Primitives only | Owned and borrowed types |
+|---|---|---|
+| Types known to the compiler | `externref_ptr`, `externref` | `externref_ptr`, `Externref`, `ExternrefRef<'a>`, `ByValue<_>` |
+| Owned and borrowed types | in libraries | in `core::arch::wasm32` |
+| Live parameter slot | promised by the caller: a function taking an `externref` must be `unsafe` | checked as a borrow |
+| Uniquely owned return slot | promised by the body, through a new unsafe attribute | checked as a move |
+| Defining an export | `unsafe`, even if the body only uses safe types | safe |
+| New rules | a function must be `unsafe` because of the types in its signature | each by-value position admits one type, and export parameter lifetimes are restricted |
+| Export parameter | an owned heap slot which the body must free, since a raw pointer cannot be scoped to the call | a borrowed slot scoped to the call, copied with `to_owned()` if kept |
 
-This is not sound, because the conversions act on the slots they are given:
+With primitives only, neither obligation can be checked. A raw pointer can
+dangle in safe code, so a call which reads one must be `unsafe`. And since it is
+`Copy`, a body can return a slot that is still owned elsewhere, which the export
+then frees:
 
-* **A by-value parameter is read.** Passing an externref by value means loading
-  it from the argument slot, so the slot must be live for the call. A raw
-  pointer can dangle in safe code, so every function taking one by value would
-  have to be `unsafe` to call.
-* **A by-value return is freed.** The Rust body returns a slot, and the exported
-  function must return the value in it. Nothing else can free that slot
-  afterwards, so the boundary must, and the body must therefore return a heap
-  slot that nothing else refers to. With a `Copy` raw pointer, safe code can
-  return a slot that is still owned elsewhere:
-  ```rs
-  extern "C" fn get() -> externref {
-      CACHE.with(|c| externref::from(c.as_externref().as_raw()))
-  }
-  ```
+```rs
+extern "C" fn get() -> externref {
+    CACHE.with(|c| externref::from(c.as_externref().as_raw()))
+}
+```
 
-Rust cannot express either obligation on a raw type. The first needs a rule that
-a function is rejected unless it is `unsafe` because of the types in its
-signature, including function pointer types after generic substitution, and
-Rust never derives the safety of a function from its signature. The second is an
-obligation on the body rather than the caller, which `unsafe fn` does not
-cover, so it needs a new unsafe attribute. Every exported function handling an
-externref would then be `unsafe` to define and to call, even if its body only
-used safe types.
+Both need something new in the language. The first needs a rule that a function
+is rejected unless it is `unsafe` because of the types in its signature,
+including function pointer types after generic substitution, and Rust never
+derives the safety of a function from its signature. The second is an obligation
+on the body rather than the caller, which `unsafe fn` does not cover, so it
+needs a new unsafe attribute. Every exported function handling an externref is
+then `unsafe` to define and to call, even if its body only uses safe types.
+Leaking is not part of this: a body which never frees its parameter slot pins a
+host object, which is safe.
 
-The two obligations are a borrow and a transfer of ownership: a parameter slot
-must be live for the duration of the call, and a return slot must be uniquely
-owned. Rust already expresses both of these in types. So instead of a raw
-by-value type, this proposal marks by-value positions on types which carry these
-invariants: `ExternrefRef<'a>` for parameters and `Externref` for returns.
+In exchange it is the smaller proposal. It adds two types with no invariants,
+and leaves the shape of the owned and borrowed types to libraries.
 
-This is why the owned and borrowed types are part of this proposal in
-`core::arch::wasm32` rather than left to libraries. The compiler's conversions
+With owned and borrowed types, both obligations are checked, and functions
+passing externrefs by value are safe to define. The cost is that the types are
+part of this proposal in `core::arch::wasm32`. The compiler's conversions
 establish their invariants and rely on them, so they must be types that the
-compiler knows.
+compiler knows. It also needs rules of its own, which are given in
+[Export Parameter Lifetimes](#export-parameter-lifetimes).
+
+The rest of this document specifies the design with owned and borrowed types.
+
+#### Marking the By-Value Positions
+
+With owned and borrowed types there is a second choice, of how a signature says
+which positions are by value. Either a wrapper marks them, or the types are by
+value themselves and `externref_ptr` is the only pointer form:
+
+```rs
+// __externref_t c_import(__externref_t x, __externref_t* y);
+
+// `ByValue<_>` wrapper
+fn c_import(x: ByValue<ExternrefRef<'_>>, y: ExternrefRef<'_>) -> ByValue<Externref>;
+
+// No wrapper
+fn c_import(x: ExternrefRef<'_>, y: externref_ptr) -> Externref;
+```
+
+| | `ByValue<_>` wrapper | No wrapper |
+|---|---|---|
+| Types added | one generic wrapper | none |
+| At the boundary | `ByValue::new(x)`, `x.into_inner()` | nothing |
+| `__externref_t*` positions | `Externref`, `ExternrefRef<'a>` | `externref_ptr` only |
+| ABI of `Externref` and `ExternrefRef<'a>` | a table index in every position | `__externref_t` at the top level, a table index in a field |
+| Rejected as a top-level type parameter | `ByValue<_>` | `Externref`, `ExternrefRef<'a>` |
+
+This document is written with `ByValue<_>`. The choice is open, and is tracked
+in [#9](https://github.com/wasm-bindgen/rust-externref-rfc/issues/9).
 
 ### Owned and Borrowed Externref Pointers
 
