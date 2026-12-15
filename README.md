@@ -45,30 +45,33 @@ Feedback on the proposal was mixed. The central objection is that Rust's operati
 
 This proposal represents the alternative: rather than representing `externref` values, Rust represents only pointers to them.
 
-## Design
+## Proposal
 
 This proposal specifies a boxed externref which, instead of referring to the unsized and unrepresentable `__externref_t`, is built on `externref_ptr`, a raw pointer to a table slot holding the externref, which is fully sized and representable. On top of it, `Externref` is an owned pointer freed on drop and `ExternrefRef<'a>` is a borrowed one, analogous to `RawFd`, `OwnedFd` and `BorrowedFd<'a>`.
 
 To support FFI, `extern "C"` signatures may use a `ByValue<_>` wrapper which acts as an ABI signal that the position is marshalled as `__externref_t` rather than as a table index. Arguments are `ByValue<ExternrefRef<'_>>` and returns are `ByValue<Externref>`. This is then fully compatible with C and JS linking conventions for proper `externref` passing on the FFI boundary.
 
-The `ByValue<_>` wrapper works by having the compiler emit table operations at the boundary: for an argument, the `externref` is loaded from the borrowed slot with `table.get` and passed by value; for a return, a slot is allocated and the returned `externref` is stored into it with `table.set`.
+The `ByValue<_>` wrapper works by having the compiler emit table operations at the boundary: on an import, an argument is loaded from its borrowed slot with `table.get` and a returned `externref` is stored into a newly allocated slot with `table.set`; symmetrically on an export, an incoming argument is stored into a call-scoped slot and a returned slot is loaded and freed.
 
-The WAT example above corresponds to the following Rust:
+For example:
 
 ```rs
-use core::arch::wasm32::{ByValue, ExternrefRef};
+use core::arch::wasm32::{AsExternref, ByValue, Externref, ExternrefRef};
 
 unsafe extern "C" {
+    fn format(s: ByValue<ExternrefRef<'_>>) -> ByValue<Externref>;
     fn log(s: ByValue<ExternrefRef<'_>>);
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn greet(s: ByValue<ExternrefRef<'_>>) {
-    unsafe { log(s) }
+extern "C" fn greet(s: ByValue<ExternrefRef<'_>>) -> ByValue<Externref> {
+    let formatted: Externref = unsafe { format(s) }.into_inner();
+    unsafe { log(ByValue::new(formatted.as_externref())) };
+    ByValue::new(formatted)
 }
 ```
 
-`greet` exports with the Wasm signature `(param externref)` and `log` imports with the same signature; the `externref` is passed through directly.
+`greet` exports with the Wasm signature `(param externref) (result externref)`, `format` imports `(param externref) (result externref)`, and `log` imports `(param externref)`. The incoming `s` is borrowed for the call, `format` returns a newly owned `Externref`, `log` borrows it without copying, and returning `ByValue::new(formatted)` transfers ownership to the export wrapper to load and free the slot.
 
 The by-value positions are marked on the owned and borrowed types rather than on a raw type because the boundary acts on the slots it is given: an argument slot is read, so it must be live for the call, and a returned slot is freed, so it must be uniquely owned. These are a borrow and a transfer of ownership, which `ExternrefRef<'a>` and `Externref` express in the type system, so that functions passing externrefs by value are safe to define and call.
 
