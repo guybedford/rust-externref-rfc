@@ -336,39 +336,6 @@ compiler knows. It also needs rules of its own, which are given in
 
 The rest of this document specifies the design with owned and borrowed types.
 
-#### Marking the By-Value Positions
-
-With owned and borrowed types there is a second choice, of how a signature says
-which positions are by value. Either a wrapper marks them, or the types are by
-value themselves and `externref_ptr` is the only pointer form:
-
-```rs
-// __externref_t c_import(__externref_t x, __externref_t* y);
-
-// `ByValue<_>` wrapper
-fn c_import(x: ByValue<ExternrefRef<'_>>, y: ExternrefRef<'_>) -> ByValue<Externref>;
-
-// No wrapper
-fn c_import(x: ExternrefRef<'_>, y: externref_ptr) -> Externref;
-```
-
-| | `ByValue<_>` wrapper | No wrapper |
-|---|---|---|
-| Types added | one generic wrapper | none |
-| At the boundary | `ByValue::new(x)`, `x.into_inner()` | nothing |
-| `__externref_t*` positions | `Externref`, `ExternrefRef<'a>` | `externref_ptr` only (`Externref` params and `ExternrefRef<'_>` returns are errors) |
-| ABI of `Externref` and `ExternrefRef<'a>` | a table index in every position | `__externref_t` at the top level, a table index in a field |
-| `#[repr(transparent)]` newtypes (e.g. `JsValue(Externref)`) | table index, matching `Externref` | must either propagate by-value rules to newtypes or break `repr(transparent)` ABI equivalence |
-| Rejected as a top-level type parameter | `ByValue<_>` | `Externref`, `ExternrefRef<'a>` |
-
-Using two dedicated wrapper types (e.g. `ExternrefVal` and
-`ExternrefRefVal<'a>`) instead of a generic `ByValue<_>` avoids the
-`ByValueRepr` trait, with the same boundary wrapping and ABI trade-offs as the
-`ByValue<_>` column.
-
-This document is written with `ByValue<_>`. The choice is open, and is tracked
-in [#9](https://github.com/wasm-bindgen/rust-externref-rfc/issues/9).
-
 ### Owned and Borrowed Externref Pointers
 
 We define two types `Externref` and `ExternrefRef<'a>`. The first represents an
@@ -411,7 +378,6 @@ pub trait AsExternref {
 }
 impl AsExternref for Externref { /* ... */ }
 impl AsExternref for ExternrefRef<'_> { /* ... */ }
-impl<T: AsExternref + ByValueRepr> AsExternref for ByValue<T> { /* ... */ }
 impl<T: AsExternref + ?Sized> AsExternref for &T { /* ... */ }
 
 impl ExternrefRef<'_> {
@@ -480,10 +446,60 @@ impl Clone for Externref {
 
 ### Passing Raw Externrefs to/from foreign functions
 
-We need a value that has C ABI `__externref_t`. For this purpose, we define the
-`ByValue<T>` langitem. When this appears as an argument or a return value to an
-`extern "C"` function, the compiler emits special wrapper code to convert
-to/from raw `__externref_t`.
+With `Externref` and `ExternrefRef<'a>` defined, an `extern "C"` signature still
+needs a way to say which positions are passed by value as bare `__externref_t`
+rather than as a table index (`__externref_t*`).
+
+#### Marking the By-Value Positions
+
+The simplest option is no wrapper at all: `Externref` and `ExternrefRef<'a>` are
+passed by value at the top level of an `extern "C"` signature, and
+`externref_ptr` is the only pointer form. That avoids boundary wrapping noise,
+but introduces four problems: `Externref` and `ExternrefRef<'a>` become
+context-sensitive in ABI (`__externref_t` at the top level, a table index in a
+field), `#[repr(transparent)]` newtypes around them (such as `JsValue(Externref)`)
+either break `repr(transparent)` ABI equivalence or inherit the by-value
+restrictions, they cannot be substituted for top-level type parameters of
+`extern "C"` definitions (see [Export Parameter Lifetimes](#export-parameter-lifetimes)),
+and safe `__externref_t*` positions (such as C out-pointers) fall back to raw
+`externref_ptr`.
+
+Adding a `ByValue<_>` wrapper isolates the by-value ABI to wrapped positions and
+keeps `Externref` and `ExternrefRef<'a>` as table indices everywhere:
+
+```rs
+// __externref_t c_import(__externref_t x, __externref_t* y);
+
+// No wrapper
+fn c_import(x: ExternrefRef<'_>, y: externref_ptr) -> Externref;
+
+// `ByValue<_>` wrapper
+fn c_import(x: ByValue<ExternrefRef<'_>>, y: ExternrefRef<'_>) -> ByValue<Externref>;
+```
+
+| | No wrapper | `ByValue<_>` wrapper |
+|---|---|---|
+| Types added | none | one generic wrapper |
+| At the boundary | nothing | `ByValue::new(x)`, `x.into_inner()` |
+| `__externref_t*` positions | `externref_ptr` only (`Externref` params and `ExternrefRef<'_>` returns are errors) | `Externref`, `ExternrefRef<'a>` |
+| ABI of `Externref` and `ExternrefRef<'a>` | `__externref_t` at the top level, a table index in a field | a table index in every position |
+| `#[repr(transparent)]` newtypes (e.g. `JsValue(Externref)`) | must either propagate by-value rules to newtypes or break `repr(transparent)` ABI equivalence | table index, matching `Externref` |
+| Rejected as a top-level type parameter | `Externref`, `ExternrefRef<'a>` | `ByValue<_>` |
+
+Using two dedicated wrapper types (e.g. `ExternrefVal` and
+`ExternrefRefVal<'a>`) instead of a generic `ByValue<_>` avoids the
+`ByValueRepr` trait, with the same boundary wrapping and ABI trade-offs as the
+`ByValue<_>` column.
+
+This document is written with `ByValue<_>`. The choice is open, and is tracked
+in [#9](https://github.com/wasm-bindgen/rust-externref-rfc/issues/9).
+
+#### The `ByValue<_>` Wrapper
+
+To mark positions with C ABI `__externref_t`, we define the `ByValue<T>` lang
+item. When this appears as an argument or a return value to an `extern "C"`
+function, the compiler emits special wrapper code to convert to/from raw
+`__externref_t`.
 
 In an `extern "C"` function signature, it is only legal for `ByValue<T>` to
 appear as a top level type. If it appears as a reference or pointer target, or
@@ -509,6 +525,7 @@ impl<T: ByValueRepr> ByValue<T> {
     pub fn into_inner(self) -> T { self.0 }
 }
 impl<T: ByValueRepr> From<T> for ByValue<T> { /* free */ }
+impl<T: AsExternref + ByValueRepr> AsExternref for ByValue<T> { /* ... */ }
 ```
 
 The four by-value positions and the slot each one works with are:
