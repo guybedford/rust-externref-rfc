@@ -43,7 +43,7 @@ Earlier in 2026, the same team now recommending this proposal drafted [RFC 3987]
 
 Feedback on the proposal was mixed. The central objection is that Rust's operational semantics assume every value can be represented as bytes (with provenance); an opaque reference owned by the host garbage collector cannot, so a by-value `externref` type violates the language's memory model regardless of how its use is restricted.
 
-This proposal is thus a response to that: rather than representing `externref` values, Rust represents only pointers to them.
+This proposal represents the alternative: rather than representing `externref` values, Rust represents only pointers to them.
 
 ## Design
 

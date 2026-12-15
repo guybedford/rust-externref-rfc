@@ -225,8 +225,8 @@ inline:
 
 A table slot is an allocation, and `externref_ptr` is a raw pointer to it. The
 rules for allocating, using and freeing a slot are those of `*mut T` with the
-table in place of memory. Unlike `*mut T` there are no aliasing rules, since no
-Rust reference can point into the table:
+table in place of memory. There are no aliasing rules, since no Rust reference
+can point into the table:
 
 * **Undefined behaviour**: calling any helper on a null or freed slot; freeing a
   slot twice; freeing a slot that did not come from `externref_alloc`.
@@ -258,11 +258,12 @@ obligation:
 There are two places to put these obligations, which give two designs:
 
 * **Primitives only.** One more raw type marks the by-value positions:
-  `externref`, the same table index as `externref_ptr`, passed as a bare
-  `__externref_t` when it is a top-level parameter or return. It has no lifetime
-  and no invariants, so the obligations fall on the programmer through `unsafe`.
-  Owned and borrowed types are an ordinary library over the raw types, as
-  `OwnedFd` and `BorrowedFd<'a>` are over `RawFd`.
+  `externref`, a `Copy` wrapper around `externref_ptr` with the same table index
+  representation, passed as a bare `__externref_t` when it is a top-level
+  parameter or return. It has no lifetime and no invariants, so the obligations
+  fall on the programmer through `unsafe`. Owned and borrowed types are an
+  ordinary library over the raw types, as `OwnedFd` and `BorrowedFd<'a>` are
+  over `RawFd`.
 * **Owned and borrowed types.** The obligations are a borrow and a transfer of
   ownership, which Rust already expresses in types. The by-value positions are
   marked on types which carry them as invariants, `ExternrefRef<'a>` for
@@ -296,9 +297,9 @@ extern "C" fn c_export(x: ByValue<ExternrefRef<'_>>) -> ByValue<Externref> { /* 
 | Owned and borrowed types | in libraries | in `core::arch::wasm32` |
 | Live parameter slot | promised by the caller: a function taking an `externref` must be `unsafe` | checked as a borrow |
 | Uniquely owned return slot | promised by the body, through a new unsafe attribute | checked as a move |
-| Defining an export | `unsafe`, even if the body only uses safe types | safe |
+| Export signatures | `unsafe` to call (parameters) or to define (returns), even if the body only uses safe types | safe |
 | New rules | a function must be `unsafe` because of the types in its signature | each by-value position admits one type, and export parameter lifetimes are restricted |
-| Export parameter | an owned heap slot which the body must free, since a raw pointer cannot be scoped to the call | a borrowed slot scoped to the call, copied with `to_owned()` if kept |
+| Export parameter | a call-scoped slot whose lifetime is an unchecked `unsafe` precondition on the body, or an owned heap slot which the body must free | a borrowed slot scoped to the call, copied with `to_owned()` if kept |
 
 With primitives only, neither obligation can be checked. A raw pointer can
 dangle in safe code, so a call which reads one must be `unsafe`. And since it is
@@ -316,10 +317,12 @@ is rejected unless it is `unsafe` because of the types in its signature,
 including function pointer types after generic substitution, and Rust never
 derives the safety of a function from its signature. The second is an obligation
 on the body rather than the caller, which `unsafe fn` does not cover, so it
-needs a new unsafe attribute. Every exported function handling an externref is
-then `unsafe` to define and to call, even if its body only uses safe types.
-Leaking is not part of this: a body which never frees its parameter slot pins a
-host object, which is safe.
+needs a new unsafe attribute. Every exported function handling an externref then
+requires `unsafe` — to call if it takes one, and to define if it returns one —
+even if its body only uses safe types. Export parameters can be either
+call-scoped (leaving the body's `unsafe` code to not use the slot after return)
+or heap-allocated (in which case failing to free one leaks a host object, which
+is safe).
 
 In exchange it is the smaller proposal. It adds two types with no invariants,
 and leaves the shape of the owned and borrowed types to libraries.
@@ -353,9 +356,15 @@ fn c_import(x: ExternrefRef<'_>, y: externref_ptr) -> Externref;
 |---|---|---|
 | Types added | one generic wrapper | none |
 | At the boundary | `ByValue::new(x)`, `x.into_inner()` | nothing |
-| `__externref_t*` positions | `Externref`, `ExternrefRef<'a>` | `externref_ptr` only |
+| `__externref_t*` positions | `Externref`, `ExternrefRef<'a>` | `externref_ptr` only (`Externref` params and `ExternrefRef<'_>` returns are errors) |
 | ABI of `Externref` and `ExternrefRef<'a>` | a table index in every position | `__externref_t` at the top level, a table index in a field |
+| `#[repr(transparent)]` newtypes (e.g. `JsValue(Externref)`) | table index, matching `Externref` | must either propagate by-value rules to newtypes or break `repr(transparent)` ABI equivalence |
 | Rejected as a top-level type parameter | `ByValue<_>` | `Externref`, `ExternrefRef<'a>` |
+
+Using two dedicated wrapper types (e.g. `ExternrefVal` and
+`ExternrefRefVal<'a>`) instead of a generic `ByValue<_>` avoids the
+`ByValueRepr` trait, with the same boundary wrapping and ABI trade-offs as the
+`ByValue<_>` column.
 
 This document is written with `ByValue<_>`. The choice is open, and is tracked
 in [#9](https://github.com/wasm-bindgen/rust-externref-rfc/issues/9).
@@ -493,7 +502,6 @@ impl ByValueRepr for ExternrefRef<'_> {}
 /// Marker: at a non-`"Rust"` ABI boundary the C side sees a bare
 /// `__externref_t`; the Rust side sees `T`.
 #[lang = "externref_by_value"]
-#[repr(transparent)]
 pub struct ByValue<T: ByValueRepr>(T);
 
 impl<T: ByValueRepr> ByValue<T> {
@@ -694,8 +702,9 @@ let p: extern "C" fn(ByValue<ExternrefRef<'static>>) = f;
 ```
 
 By-value positions must therefore be written out in the definition. If a type
-parameter is a top-level parameter or return type of an `extern "C"` definition,
-instantiating it with `ByValue<_>` is an error, reported at monomorphization.
+parameter or associated type is a top-level parameter or return type of an
+`extern "C"` definition, instantiating it with `ByValue<_>` is an error,
+reported at monomorphization.
 
 #### `ByValue<_>` and Function Pointers
 
