@@ -156,8 +156,9 @@ allocating, using and freeing a slot are those of `*mut T` with the table in
 place of memory. Because no Rust reference can point into the table, it has no
 aliasing rules just like any raw pointer not derived from a reference.
 
-Using a null or freed slot, or freeing a slot twice, is therefore undefined
-behaviour in both phases, which is why the helpers are `unsafe`.
+Using a null pointer or a pointer to a freed slot, or freeing a slot twice, is
+therefore undefined behaviour in both phases, which is why the helpers are
+`unsafe`.
 
 ### Owned and Borrowed Externref Pointers
 
@@ -286,12 +287,8 @@ function defined in Rust.
 The wrappers require two things of the WebAssembly externref table index
 pointers that they are given:
 
-* **A parameter must be valid for the call.** An import wrapper reads the
-  externref through the pointer it is given. An export wrapper gives the body a
-  pointer which is only valid until the body returns.
-* **A return must be uniquely owned.** An export wrapper frees the pointer that
-  the body returns. An import wrapper returns a newly allocated pointer, which
-  the caller has to free.
+* `externref` pointer parameters must be valid for reads.
+* Ownership of externref pointer return values is transferred to the caller.
 
 The first is a borrow and the second is a move, so we mark the by-value
 positions on types which express them: `ExternrefRef<'a>` for parameters and
@@ -503,28 +500,36 @@ extern "C" fn stash_into<'a>(x: ByValue<ExternrefRef<'a>>, v: &mut Vec<Externref
 ```
 
 Both are compile errors. The lifetime of a by-value parameter of an export must
-be a lifetime parameter of the function itself which each caller chooses freely
-(*late-bound*, in the compiler's terms). The rule is checked on the signature of
-the export after type aliases are expanded.
+be elided, written `'_`. Each `'_` is a lifetime of its own which the body knows
+nothing about, so the borrow checker rejects any body which keeps the argument
+beyond the call:
 
-An elided `'_` always satisfies the rule. A lifetime cannot be `'static`, a
-lifetime parameter of an enclosing `impl`, or mentioned in a `where` clause or
-bound. It also may not appear in the return type, or in the type of another
-parameter that is not a by-value externref parameter. Several by-value
-parameters may share one lifetime, since all of the wrapper's slots are live for
-the same call.
+```rs
+extern "C" fn stash(x: ByValue<ExternrefRef<'_>>) {
+    KEEP.set(Some(x.into_inner())) // ERROR: borrowed data escapes the function
+}
+```
 
-Rust already has a rule of this kind for `Drop` impls, for the same reason. Drop
-glue is a compiler-generated caller which cannot be checked against a
-specialized signature, so given a `struct Foo<'a>`, writing
-`impl Drop for Foo<'static>` is rejected (E0366).
+The rule is checked on the signature of the export after type aliases are
+expanded, so an alias cannot hide a named lifetime. The return type may not use
+the lifetime either, which elision would otherwise allow when it is the only
+one in the parameters:
 
-The rule applies only to exports. Imports and function pointer types may name
-any lifetime. When they are called from Rust, the lifetime is a requirement on
-the caller which the borrow checker enforces, and the import wrapper only reads
-the slot. When a function pointer is passed to C and called from there, the
-function it points at is either a C function, which receives the externref by
-value, or an export, which has already been checked:
+```rs
+// ERROR: the return type borrows from a by-value parameter
+extern "C" fn first(x: ByValue<ExternrefRef<'_>>) -> ExternrefRef<'_> {
+    x.into_inner()
+}
+```
+
+`ExternrefRef<'a>` is covariant in `'a`, so nothing is lost: a body can still
+use several by-value parameters at one common lifetime.
+
+The rule applies to the definition of an export, and not to imports or function
+pointer types, which may name any lifetime. When they are called from Rust, the
+lifetime is a requirement on the caller which the borrow checker enforces, and
+the import wrapper only reads the slot. A function pointer type which names a
+lifetime does not permit a function which keeps its argument:
 
 ```rs
 unsafe extern "C" {
@@ -532,9 +537,13 @@ unsafe extern "C" {
 }
 ```
 
-An export only has this pointer type by coercion from
-`for<'a> extern "C" fn(ByValue<ExternrefRef<'a>>)`, so it cannot keep its
-argument whichever lifetime the pointer type names.
+When C calls the pointer it was given, the function it points at is either a C
+function, which receives the externref by value, or an export. Every export is
+checked where it is defined, so the first `stash` above does not exist to be
+passed to `register`. An export which does compile has the type
+`for<'a> extern "C" fn(ByValue<ExternrefRef<'a>>)` and coerces to the pointer
+type above. Its body is checked for every `'a`, so it cannot keep its argument
+whichever lifetime the pointer type names.
 
 Lifetimes are erased before a generic function is instantiated, so none of this
 can be checked through a type parameter:
@@ -854,7 +863,7 @@ types.
 | Live parameter slot | promised by the caller: a function taking an `externref` must be `unsafe` | checked as a borrow |
 | Uniquely owned return slot | promised by the body, through a new unsafe attribute | checked as a move |
 | Export signatures | `unsafe` to call (parameters) or to define (returns), even if the body only uses safe types | safe |
-| New rules | a function must be `unsafe` because of the types in its signature | each by-value position admits one type, and export parameter lifetimes are restricted |
+| New rules | a function must be `unsafe` because of the types in its signature | each by-value position admits one type, and export parameter lifetimes must be elided |
 | Export parameter | a call-scoped slot whose lifetime is an unchecked `unsafe` precondition on the body, or an owned heap slot which the body must free | a borrowed slot scoped to the call, copied with `to_owned()` if kept |
 
 The cost of the owned and borrowed types is that they have to be part of this
