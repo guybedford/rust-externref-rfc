@@ -41,49 +41,52 @@ Earlier in 2026, the same team now recommending this proposal drafted [RFC 3987]
 
 [RFC 3987](https://github.com/rust-lang/rfcs/pull/3987) specifies a direct representation of Clang's `__externref_t` for Rust, as a new opaque lang type. Its unsized property is designated unobservable by banning its usage in all generic positions and thereby restricting usage to FFI marshalling only to support the use case.
 
-Feedback on the proposal was mixed. The central objection is that Rust's operational semantics assume every value can be represented as bytes (with provenance); an opaque reference owned by the host garbage collector cannot, so a by-value `externref` type violates the language's memory model regardless of how its use is restricted.
+Feedback on the proposal was mixed, with one objection being that it violates Rust's operational semantics, which assume every value can be represented as bytes (with provenance). An opaque reference owned by the host garbage collector would by definition be a change to these semantics.
 
-This proposal is thus a response to that: rather than representing `externref` values, Rust represents only pointers to them.
+This proposal addresses the by-value conversion alternative to that proposal, while introducing an externref pointer.
 
-## Design
+## Proposal
 
-This proposal specifies a boxed `Externref` which, instead of referring to the unsized and unrepresentable `__externref_t`, represents a transparent wrapper around `__externref_t*`, which is fully sized and representable.
+This proposal specifies a boxed externref which, instead of referring to the unsized and unrepresentable `__externref_t`, is built on `externref_ptr`, a raw pointer to the externref, which is fully sized and representable. On top of it, `Externref` is an owned pointer freed on drop and `ExternrefRef<'a>` is a borrowed one, analogous to `RawFd`, `OwnedFd` and `BorrowedFd<'a>`.
 
-To support FFI, `extern "C"` signatures may use a `ByValue<_>` wrapper which acts as an ABI signal that the position is marshalled as `__externref_t` rather than `__externref_t*`. Arguments are `ByValue<ExternrefRef<'_>>` and returns are `ByValue<Externref>`. This is then fully compatible with C and JS linking conventions for proper `externref` passing on the FFI boundary.
+To support FFI, `extern "C"` signatures may use a `ByValue<_>` wrapper which acts as an ABI signal that the position is marshalled as `__externref_t` rather than as a table index. Arguments are `ByValue<ExternrefRef<'_>>` and returns are `ByValue<Externref>`. This is then fully compatible with C and JS linking conventions for proper `externref` passing on the FFI boundary.
 
-The `ByValue<_>` wrapper works by having the compiler emit table operations at the boundary: for an argument, the `externref` is loaded from the borrowed slot with `table.get` and passed by value; for a return, a slot is allocated and the returned `externref` is stored into it with `table.set`.
+The `ByValue<_>` wrapper works by having the compiler emit table operations at the boundary: on an import, an argument is loaded from its borrowed slot with `table.get` and a returned `externref` is stored into a newly allocated slot with `table.set`; symmetrically on an export, an incoming argument is stored into a call-scoped slot and a returned slot is loaded and freed.
 
-The WAT example above corresponds to the following Rust:
+For example:
 
 ```rs
-use core::arch::wasm32::{ByValue, ExternrefRef};
+use core::arch::wasm32::{AsExternref, ByValue, Externref, ExternrefRef};
 
 unsafe extern "C" {
+    fn format(s: ByValue<ExternrefRef<'_>>) -> ByValue<Externref>;
     fn log(s: ByValue<ExternrefRef<'_>>);
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn greet(s: ByValue<ExternrefRef<'_>>) {
-    unsafe { log(s) }
+extern "C" fn greet(s: ByValue<ExternrefRef<'_>>) -> ByValue<Externref> {
+    let formatted: Externref = unsafe { format(s) }.into_inner();
+    unsafe { log(ByValue::new(formatted.as_externref())) };
+    ByValue::new(formatted)
 }
 ```
 
-`greet` exports with the Wasm signature `(param externref)` and `log` imports with the same signature; the `externref` is passed through directly.
+`greet` exports with the Wasm signature `(param externref) (result externref)`, `format` imports `(param externref) (result externref)`, and `log` imports `(param externref)`. The incoming `s` is borrowed for the call, `format` returns a newly owned `Externref`, `log` borrows it without copying, and returning `ByValue::new(formatted)` transfers ownership to the export wrapper to load and free the slot.
+
+`ByValue<_>` wraps the owned and borrowed types rather than a raw pointer type because of what the compiler does with the pointer in each case. An argument is read during the call, so its pointer must stay valid for the call, which is a borrow. A returned pointer is freed by the export wrapper, so it must be uniquely owned, which is a move. `ExternrefRef<'a>` and `Externref` express both in the type system, so that functions passing externrefs by value are safe to define and call.
 
 While this approach does incur an overhead over a pure `externref` representation due to these extra table operations, it is exactly the model existing Wasm toolchains such as wasm-bindgen already implement today: a `JsValue` is an index into a JS-side heap table, with a `table.get`/`table.set` on every boundary crossing. Moving that model into the compiler costs nothing new relative to current Rust-to-JS practice, while gaining a C-compatible ABI and compiler visibility into the table operations.
 
-That visibility is what enables optimization. Because slot allocation and free carry the same LLVM attributes as `malloc` and `free`, the existing optimization pipeline removes paired allocations whose slot does not escape, so inlined chains of table store and table load fold away to direct `externref` passing, achieving parity with `__externref_t` marshalling in C.
+That visibility is what enables optimization. Hood Chatham's [LLVM RFC for `__externref_t` pointers](https://discourse.llvm.org/t/rfc-webassembly-externref-t-pointers-in-clang-and-llvm/91914) makes table slots pointers that LLVM understands, with slot allocation and free carrying the same attributes as `malloc` and `free`. The existing optimization pipeline then removes paired allocations whose slot does not escape, so inlined chains of table store and table load fold away to direct `externref` passing, achieving parity with `__externref_t` marshalling in C.
 
 [See the complete proposal here](externref-proposal.md).
 
 ### Tradeoffs
 
-Unlike `__externref_t` which is widely supported in Clang, this proposal is dependent on Hood Chatham's [LLVM RFC for `__externref_t` pointers](https://discourse.llvm.org/t/rfc-webassembly-externref-t-pointers-in-clang-and-llvm/91914), which has not yet been approved.
+The proposal does not depend on new backend support. In a first phase Rust owns the table and its allocator, since `externref_ptr` is opaque and can be represented as a plain table index. This gives complete by-value interop with C and the host, at the cost that existing toolchains pay today.
 
-Without the LLVM RFC, Rust would need to define its own externref table, but then the important optimization passes are not guaranteed without LLVM being aware of the table and its operator semantics.
+The optimizations, and sharing slots with C as `__externref_t*`, depend on the LLVM RFC, which has not yet been approved. Adopting it is a change of representation only, with no change to user code.
 
 ## Next Steps
 
 We are currently seeking early feedback on this proposal approach, to determine whether it should be recommended for RFC.
-
-While https://github.com/rust-lang/rfcs/pull/3987 is effectively a simpler proposal, we believe this is the best sound alternative framing to the shortcomings that were raised there.
